@@ -101,7 +101,7 @@ impl View {
             return;
         }
         self.sent.insert(id, value.clone());
-        host::page_edit(self.page(), id, &change(value));
+        host::page_edit(self.page(), &host::PageTarget::Id(id.into()), &change(value));
     }
 }
 
@@ -435,8 +435,7 @@ fn setup(app: &mut App) {
     );
     app.add_systems(Schedule::PostUpdate, post);
 
-    app.add_observer(on_container_opened);
-    app.add_observer(on_container_closed);
+    app.add_observer(on_container_event);
     app.add_observer(on_container_slot);
     app.add_observer(on_click);
     app.add_observer(on_hotkey);
@@ -483,7 +482,7 @@ fn snap_input(
     // reads it. A skipped run means every resource equals what this one copied.
     let f = &mut st().f;
     f.mouse = mouse.map(|m| m.clone()).unwrap_or_default();
-    f.keys = kb.map(|k| Keys { held: k.pressed.clone(), once: k.pressed_once.clone() }).unwrap_or_default();
+    f.keys = kb.map(|k| Keys::of(&k)).unwrap_or_default();
     f.pick = pick.map(|p| p.clone()).unwrap_or_default();
     f.held_serial = grabbed.map_or(0, |g| g.serial);
     f.targeting = target.is_some_and(|t| t.is_targeting);
@@ -513,7 +512,7 @@ fn snap_game(
         s.f.backpack = e.serials.get(LAYER_BACKPACK).copied().unwrap_or(0);
     }
 
-    let get = |k: &str, d: i32| values.as_ref().and_then(|v| v.values.iter().find(|o| o.key == k).map(|o| o.value)).unwrap_or(d);
+    let get = |k: &str, d: i32| values.as_ref().and_then(|v| v.get(k)).unwrap_or(d);
     s.opts.containers = get(OPT_CONTAINERS, 0) != 0;
     s.opts.quick_move = get(OPT_QUICK_MOVE, 1) != 0;
     s.opts.multi_move = get(OPT_MULTI_MOVE, 0) != 0;
@@ -824,7 +823,7 @@ fn leave_game(s: &mut State, cmds: &mut Commands) {
 /// box, not a pick of the destination.
 fn track_quick_move_target(s: &mut State) {
     let f = &s.f;
-    if !s.opts.quick_move || !f.mouse.left_pressed || f.keys.held(KEY_LCTRL) || f.keys.held(KEY_RCTRL) {
+    if !s.opts.quick_move || !f.mouse.left_pressed || f.keys.ctrl() {
         return;
     }
     if s.opts.multi_move && f.keys.shift() {
@@ -951,14 +950,14 @@ fn quick_move_key_held(s: &State) -> bool {
     s.f.host_hotkeys
         .iter()
         .find(|h| h.action == "QuickMoveItem")
-        .is_some_and(|h| s.f.keys.binding_held(h.key, h.ctrl, h.shift, h.alt))
+        .is_some_and(|h| s.f.keys.binding_held(&h.key))
 }
 
 /// Shift + drag on empty grid space draws a box; on release every visible, unpinned
 /// cell of that window whose centre it covers is selected.
 fn select(s: &mut State, cmds: &mut Commands, left_pressed: bool) {
     let (x, y) = (s.f.mouse.x, s.f.mouse.y);
-    if s.f.keys.once(KEY_ESCAPE) && !s.sel.dragging {
+    if s.f.keys.once(key_code::ESCAPE) && !s.sel.dragging {
         s.sel.clear();
     }
 
@@ -1048,12 +1047,11 @@ fn boxed(a: (f32, f32), b: (f32, f32)) -> ((f32, f32), (f32, f32)) {
 // ── observers ───────────────────────────────────────────────────────────────────
 
 #[system]
-fn on_container_opened(ev: On<Event, ContainerOpenedEvent>, positions: Option<ResMut<ContainerPositions>>, mut cmds: Commands) {
-    open_window(&mut cmds, positions, ev.serial, ev.graphic);
-}
-
-#[system]
-fn on_container_closed(ev: On<Event, ContainerClosedEvent>, mut cmds: Commands) {
+fn on_container_event(ev: On<Event, ContainerEvent>, positions: Option<ResMut<ContainerPositions>>, mut cmds: Commands) {
+    if ev.opened {
+        open_window(&mut cmds, positions, ev.serial, ev.graphic);
+        return;
+    }
     let s = st();
     if let Some(view) = s.views.get(&ev.serial) {
         cmds.entity(view.window).despawn();
@@ -1093,7 +1091,7 @@ fn on_click(click: On<Event, UiClick>) {
 /// QuickMoveItem bound to a mouse button / the wheel: move the hovered item.
 #[system]
 fn on_hotkey(ev: On<Event, ModHotkeyFired>, pick: Option<Res<UiPick>>, mut cmds: Commands) {
-    if ev.from_mod || ev.name != "QuickMoveItem" || ev.key != 0 {
+    if ev.from_mod || ev.name != "QuickMoveItem" || ev.mouse == 0 {
         return;
     }
     let s = st();
@@ -1162,7 +1160,7 @@ fn open_window(cmds: &mut Commands, positions: Option<ResMut<ContainerPositions>
         }
     }
 
-    let Some(page) = host::page_spawn(PAGE, PAGE_HTML, PAGE_CSS, left, top) else { return };
+    let Some(page) = host::page_open(PAGE, PAGE_HTML, PAGE_CSS, Some((left, top))) else { return };
     let window = Entity::from_bits(page);
     let mut root = Node::abs(left as f32, top as f32, w as f32, h as f32);
     root.display = display::FLEX;
@@ -1277,7 +1275,7 @@ fn highlight_quick_move_target(s: &mut State) {
         }
         view.targeted = want;
         let class = "target".to_string();
-        host::page_edit(view.page(), "frame", &if want { host::PageChange::AddClass(class) } else { host::PageChange::RemoveClass(class) });
+        host::page_edit(view.page(), &host::PageTarget::Id("frame".into()), &if want { host::PageChange::AddClass(class) } else { host::PageChange::RemoveClass(class) });
     }
 }
 
@@ -1444,7 +1442,7 @@ fn rebuild_grids(s: &mut State, cmds: &mut Commands) {
             if view.heavy != heavy {
                 view.heavy = heavy;
                 let class = "heavy".to_string();
-                host::page_edit(view.page(), "load", &if heavy { host::PageChange::AddClass(class) } else { host::PageChange::RemoveClass(class) });
+                host::page_edit(view.page(), &host::PageTarget::Id("load".into()), &if heavy { host::PageChange::AddClass(class) } else { host::PageChange::RemoveClass(class) });
             }
             view.send("sort", format!("Sort: {}", view.sort.label()), host::PageChange::Text);
         }
@@ -1550,7 +1548,7 @@ fn rebuild_grids(s: &mut State, cmds: &mut Commands) {
         forget_tree(view, &mut s.tinted, true);
         let page = view.page();
         // The columns stay what cols() counts on, whatever the player's sheet says.
-        host::page_edit(page, "slots", &host::PageChange::Style(("grid-template-columns".into(), format!("repeat({cols}, {CELL}px)"))));
+        host::page_edit(page, &host::PageTarget::Id("slots".into()), &host::PageChange::Style(("grid-template-columns".into(), format!("repeat({cols}, {CELL}px)"))));
 
         for (slot, &index) in layout.iter().enumerate() {
             // The slot: no hit target, so a drop on an EMPTY one resolves to the window
@@ -1562,13 +1560,13 @@ fn rebuild_grids(s: &mut State, cmds: &mut Commands) {
             let Some(it) = item else { continue };
             if it.amount > 1 {
                 if let Some(badge) = host::page_part(page, tile_bg, "amount") {
-                    host::page_edit_element(page, badge, &host::PageChange::Text(amount_label(it.amount)));
-                    host::page_edit_element(page, tile_bg, &host::PageChange::AddClass("stack".into()));
+                    host::page_edit(page, &host::PageTarget::Element(badge), &host::PageChange::Text(amount_label(it.amount)));
+                    host::page_edit(page, &host::PageTarget::Element(tile_bg), &host::PageChange::AddClass("stack".into()));
                 }
             }
             let pinned = pinnable && s.pins.contains(&it.serial);
             if pinned {
-                host::page_edit_element(page, tile_bg, &host::PageChange::AddClass("pinned".into()));
+                host::page_edit(page, &host::PageTarget::Element(tile_bg), &host::PageChange::AddClass("pinned".into()));
             }
             // A pinned item paints in the legacy hidden-object look.
             let hue = if pinned { hue_vector(PINNED_HUE, PINNED_ALPHA) } else { hue_vector(it.hue, 1.0) };
@@ -1625,7 +1623,7 @@ fn tint(s: &mut State) {
             if s.sel.serials.contains(&cell.serial) {
                 want.insert((view.serial, cell.slot));
                 if s.tinted.insert((view.serial, cell.slot)) {
-                    host::page_edit_element(view.page(), cell.bg, &selected());
+                    host::page_edit(view.page(), &host::PageTarget::Element(cell.bg), &selected());
                 }
             }
         }
@@ -1635,7 +1633,7 @@ fn tint(s: &mut State) {
         s.tinted.remove(&key);
         let Some(view) = s.views.get(&key.0) else { continue };
         if let Some(cell) = view.cells.iter().find(|c| c.slot == key.1) {
-            host::page_edit_element(view.page(), cell.bg, &host::PageChange::RemoveClass("selected".into()));
+            host::page_edit(view.page(), &host::PageTarget::Element(cell.bg), &host::PageChange::RemoveClass("selected".into()));
         }
     }
 }

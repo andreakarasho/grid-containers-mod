@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use cuo_mod_sdk::types::{key_code, Key, KeyCode, KeyMods, KeyboardInput};
 
 pub const INSET: i32 = 8;
 pub const HEADER_H: i32 = 56;
@@ -367,53 +368,37 @@ pub fn should_skip_slot(in_table: bool, layer: u8, flags: u64, is_corpse: bool) 
     flags & TILE_WEARABLE != 0 && matches!(layer, LAYER_FACE | LAYER_BEARD | LAYER_HAIR)
 }
 
-pub const KEY_ESCAPE: i32 = 27;
-pub const KEY_LSHIFT: i32 = 160;
-pub const KEY_RSHIFT: i32 = 161;
-pub const KEY_LCTRL: i32 = 162;
-pub const KEY_RCTRL: i32 = 163;
-pub const KEY_LALT: i32 = 164;
-pub const KEY_RALT: i32 = 165;
-
-/// One frame of keyboard: held keys + this frame's press edges.
+/// One frame of keyboard: held keys + this frame's press edges (by place), and the modifiers.
 #[derive(Default)]
 pub struct Keys {
-    pub held: Vec<i32>,
-    pub once: Vec<i32>,
+    pub held: Vec<KeyCode>,
+    pub once: Vec<KeyCode>,
+    pub mods: KeyMods,
 }
 
 impl Keys {
-    pub fn held(&self, k: i32) -> bool {
+    /// From the host's keyboard.
+    pub fn of(kb: &KeyboardInput) -> Keys {
+        Keys { held: kb.pressed.iter().map(|k| k.code).collect(), once: kb.pressed_once.iter().map(|k| k.code).collect(), mods: kb.mods.clone() }
+    }
+    pub fn held(&self, k: KeyCode) -> bool {
         self.held.contains(&k)
     }
-    pub fn once(&self, k: i32) -> bool {
+    pub fn once(&self, k: KeyCode) -> bool {
         self.once.contains(&k)
     }
-    fn either(&self, a: i32, b: i32) -> bool {
-        self.held(a) || self.held(b) || self.once(a) || self.once(b)
-    }
     pub fn ctrl(&self) -> bool {
-        self.either(KEY_LCTRL, KEY_RCTRL)
+        self.mods.ctrl
     }
     pub fn shift(&self) -> bool {
-        self.either(KEY_LSHIFT, KEY_RSHIFT)
-    }
-    pub fn alt(&self) -> bool {
-        self.either(KEY_LALT, KEY_RALT)
+        self.mods.shift
     }
 
-    /// Whether one key binding is held: a modifier key counts either side.
-    pub fn binding_held(&self, key: i32, ctrl: bool, shift: bool, alt: bool) -> bool {
-        if key == 0 {
-            return false;
-        }
-        let main = match key {
-            KEY_LCTRL | KEY_RCTRL => self.ctrl(),
-            KEY_LSHIFT | KEY_RSHIFT => self.shift(),
-            KEY_LALT | KEY_RALT => self.alt(),
-            k => self.held(k) || self.once(k),
-        };
-        main && (!ctrl || self.ctrl()) && (!shift || self.shift()) && (!alt || self.alt())
+    /// Whether one key binding is held; a binding on a modifier alone has no place, only mods.
+    pub fn binding_held(&self, key: &Key) -> bool {
+        let m = &key.mods;
+        let main = if key.code == key_code::UNIDENTIFIED { m.ctrl || m.shift || m.alt } else { self.held(key.code) || self.once(key.code) };
+        main && (!m.ctrl || self.mods.ctrl) && (!m.shift || self.mods.shift) && (!m.alt || self.mods.alt)
     }
 }
 
@@ -660,13 +645,14 @@ mod tests {
     }
 
     #[test]
-    fn binding_held_matches_either_side_modifiers() {
-        let k = Keys { held: vec![KEY_RCTRL], once: vec![] };
-        assert!(k.binding_held(KEY_LCTRL, false, false, false));
-        assert!(!k.binding_held(KEY_LCTRL, false, true, false));
-        let k = Keys { held: vec![], once: vec![65, KEY_LSHIFT] };
-        assert!(k.binding_held(65, false, true, false));
-        assert!(!k.binding_held(0, false, false, false));
+    fn binding_held_matches_keys_and_modifier_only_bindings() {
+        let key = |code, ctrl, shift| Key { code, name: String::new(), mods: KeyMods { ctrl, shift, alt: false } };
+        let k = Keys { mods: KeyMods { ctrl: true, ..Default::default() }, ..Default::default() };
+        assert!(k.binding_held(&key(key_code::UNIDENTIFIED, true, false)), "a hotkey on Ctrl alone");
+        assert!(!k.binding_held(&key(key_code::UNIDENTIFIED, true, true)));
+        let k = Keys { once: vec![key_code::KEY_A], mods: KeyMods { shift: true, ..Default::default() }, ..Default::default() };
+        assert!(k.binding_held(&key(key_code::KEY_A, false, true)));
+        assert!(!k.binding_held(&key(key_code::UNIDENTIFIED, false, false)), "no key, no modifier: nothing");
     }
 
     #[test]
